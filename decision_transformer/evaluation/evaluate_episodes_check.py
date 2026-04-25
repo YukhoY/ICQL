@@ -1,0 +1,235 @@
+import numpy as np
+import torch
+import pandas as pd
+
+def evaluate_episode(
+        env,
+        state_dim,
+        act_dim,
+        model,
+        max_ep_len=1000,
+        device='cuda',
+        target_return=None,
+        mode='normal',
+        state_mean=0.,
+        state_std=1.,
+):
+
+    model.eval()
+    model.to(device=device)
+
+    with torch.no_grad():
+        state_mean = torch.from_numpy(state_mean).to(device=device)
+        state_std = torch.from_numpy(state_std).to(device=device)
+
+        state = env.reset()
+
+        # we keep all the histories on the device
+        # note that the latest action and reward will be "padding"
+        states = torch.from_numpy(state).reshape(1, state_dim).to(device=device, dtype=torch.float32)
+        actions = [torch.zeros((1, act_dim), device=device, dtype=torch.float32)]
+        rewards = [torch.zeros((1, 1), device=device, dtype=torch.float32)]
+        timesteps = torch.tensor(0, device=device, dtype=torch.long).reshape(1, 1)
+
+        episode_return, episode_length = 0, 0
+        for t in range(max_ep_len):
+            action = model.get_action(
+                (states.to(dtype=torch.float32) - state_mean) / state_std,
+                torch.cat(actions, dim=0).to(dtype=torch.float32),
+                torch.cat(rewards, dim=0).to(dtype=torch.float32),
+                None,
+                timesteps=timesteps.to(dtype=torch.long),
+            )            
+            
+            action = action.detach().cpu().numpy()
+
+            state, reward, done, _ = env.step(action)
+            
+            actions.insert(-1, torch.from_numpy(action).reshape(1, act_dim).to(device))
+            rewards.insert(-1, torch.tensor(reward).reshape(1).unsqueeze(0).to(device))
+
+            cur_state = torch.from_numpy(state).to(device=device).reshape(1, state_dim)
+            states = torch.cat([states, cur_state], dim=0)
+#             rewards[-1] = reward
+
+            timesteps = torch.cat(
+            [timesteps,
+             torch.ones((1, 1), device=device, dtype=torch.long) * (t+1)], dim=1)
+
+            episode_return += reward
+            episode_length += 1
+
+            if done:
+                break
+
+    return episode_return, episode_length
+
+
+def evaluate_episode_rtg(
+        env,
+        state_dim,
+        act_dim,
+        model,
+        critic,
+        max_ep_len=2000,
+        scale=1000.,
+        state_mean=0.,
+        state_std=1.,
+        device='cuda',
+        target_return=None,
+        mode='normal',
+    ):
+
+    model.eval()
+    model.to(device=device)
+
+    state_mean = torch.from_numpy(state_mean).to(device=device)
+    state_std = torch.from_numpy(state_std).to(device=device)
+
+    state = env.reset()
+    if mode == 'noise':
+        state = state + np.random.normal(0, 0.1, size=state.shape)
+
+    # we keep all the histories on the device
+    # note that the latest action and reward will be "padding"
+    states = torch.from_numpy(state).reshape(1, state_dim).to(device=device, dtype=torch.float32)
+    actions = [torch.zeros((1, act_dim), device=device, dtype=torch.float32)]
+    ep_return = target_return
+    if len(ep_return) > 1:
+        target_return = torch.tensor(ep_return, device=device, dtype=torch.float32).unsqueeze(-1)
+    else:
+        target_return = torch.tensor(ep_return, device=device, dtype=torch.float32).reshape(1, 1)
+    timesteps = torch.tensor(0, device=device, dtype=torch.long).reshape(1, 1)
+    rewards = [torch.zeros((1, 1), device=device, dtype=torch.float32)]
+
+    sim_states = []
+    stats = {}
+    episode_return, episode_length = 0, 0
+    with torch.no_grad():
+        for t in range(max_ep_len):
+            action = model.get_action(
+                critic,
+                (states.to(dtype=torch.float32) - state_mean) / state_std,
+                torch.cat(actions, dim=0).to(dtype=torch.float32),
+                torch.cat(rewards, dim=0).to(dtype=torch.float32),
+                target_return.to(dtype=torch.float32),
+                timesteps.to(dtype=torch.long),
+            )
+            # stats[t] = stat
+            action = action.detach().cpu().numpy().flatten()
+
+            state, reward, done, _ = env.step(action)
+            
+            actions.insert(-1, torch.from_numpy(action).reshape(1, act_dim).to(device))
+            rewards.insert(-1, torch.tensor(reward).reshape(1).unsqueeze(0).to(device))
+
+            cur_state = torch.from_numpy(state).to(device=device).reshape(1, state_dim)
+            states = torch.cat([states, cur_state], dim=0)
+
+            if mode != 'delayed':
+                pred_return = target_return[:,-1:] - (reward/scale)
+            else:
+                pred_return = target_return[:,-1:]
+            target_return = torch.cat(
+                [target_return, pred_return], dim=1)
+            timesteps = torch.cat(
+                [timesteps,
+                torch.ones((1, 1), device=device, dtype=torch.long) * (t+1)], dim=1)
+
+            episode_return += reward
+            episode_length += 1
+
+            if done:
+                break
+
+    return episode_return, episode_length, stats
+
+def parallel_evaluate_episode_rtg(
+    num_episodes,
+    vec_env,
+    state_dim,
+    act_dim,
+    model,
+    critic,
+    max_ep_len=2000,
+    scale=1000.,
+    state_mean=0.,
+    state_std=1.,
+    device='cuda',
+    target_return=None,
+    mode='normal',
+):
+
+    model.eval()
+    model.to(device=device)
+
+    state_mean = torch.from_numpy(state_mean).to(device=device)
+    state_std = torch.from_numpy(state_std).to(device=device)
+
+    state = vec_env.reset()
+    if mode == 'noise':
+        state = state + np.random.normal(0, 0.1, size=state.shape)
+
+    # we keep all the histories on the device
+    # note that the latest action and reward will be "padding"
+    # states = torch.from_numpy(state).reshape(1, state_dim).to(device=device, dtype=torch.float32)
+    # actions = [torch.zeros((1, act_dim), device=device, dtype=torch.float32)]
+    states = torch.from_numpy(state).unsqueeze(1).to(device=device, dtype=torch.float32)
+    actions = torch.zeros((num_episodes, 1, act_dim), device=device, dtype=torch.float32)
+    ep_return = target_return
+    if len(ep_return) > 1:
+        target_return = torch.tensor(ep_return, device=device, dtype=torch.float32).unsqueeze(-1).unsqueeze(0).repeat(num_episodes, 1, 1)
+    else:
+        target_return = torch.tensor(ep_return, device=device, dtype=torch.float32).reshape(1, 1).unsqueeze(0).repeat(num_episodes, 1, 1)
+    timesteps = torch.tensor(0, device=device, dtype=torch.long).reshape(1, 1).unsqueeze(0).repeat(num_episodes, 1, 1)
+    rewards = torch.zeros((num_episodes, 1, 1), device=device, dtype=torch.float32)
+
+    t, dones = 0, np.zeros(num_episodes, dtype=bool)
+    episode_return, episode_length = np.zeros(num_episodes), np.zeros(num_episodes)
+    with torch.no_grad():
+        while not dones.all() and t < max_ep_len:
+            action = np.zeros((num_episodes, act_dim))
+            for i in range(num_episodes):
+                if not dones[i]:
+                    action[i] = model.get_action(
+                        critic,
+                        (states[i].to(dtype=torch.float32) - state_mean) / state_std,
+                        actions[i],
+                        rewards[i],
+                        target_return[i],
+                        timesteps[i],
+                    ).detach().cpu().numpy().flatten()
+
+            # action = action.detach().cpu().numpy().flatten()
+
+            state, reward, done, _ = vec_env.step(action)
+            
+            cur_state = torch.from_numpy(state).to(device=device).unsqueeze(1)
+            states = torch.cat([states, cur_state], dim=1)
+            
+            cur_action = torch.from_numpy(action).to(device=device).unsqueeze(1)
+            actions = torch.cat([actions, cur_action], dim=1)
+            
+            cur_reward = torch.tensor(reward).to(device=device).reshape(num_episodes, 1, 1)
+            rewards = torch.cat([rewards, cur_reward], dim=1)
+
+
+            if mode != 'delayed':
+                pred_return = target_return[:,:,-1:] - (cur_reward/scale)
+            else:
+                pred_return = target_return[:,:,-1:]
+            target_return = torch.cat(
+                [target_return, pred_return], dim=2)
+            timesteps = torch.cat(
+                [timesteps,
+                torch.ones((num_episodes, 1, 1), device=device, dtype=torch.long) * (t+1)], dim=1)
+
+            # episode_return += reward
+            # episode_length += 1
+            episode_return += reward * ~dones
+            episode_length += 1 * ~dones
+            dones = done | dones
+
+            t += 1
+
+    return episode_return, episode_length

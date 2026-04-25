@@ -1,0 +1,29 @@
+name: qt
+channels:
+  - defaults
+  - conda-forge
+  - pytorch
+  - nvidia
+dependencies:
+  - python=3.10
+  - tensorboard
+  - wandb
+  - tqdm=4.66.5
+  - packaging=24.1
+  - transformers==4.5.1
+  - pip
+  - pip:
+    - cython==0.29.37
+    - scipy==1.9.3
+    - scikit-image==0.21.0
+    - ipython==8.6.0
+    - numpy==1.23.5
+    - tqdm==4.64.1
+    - opencv-python==4.7.0.72
+    - matplotlib==3.6.2
+    - mujoco==3.1.6
+    - mujoco-py==2.1.2.14
+    - blosc
+    - patchelf
+    - einops
+
